@@ -52,6 +52,7 @@ function setup(
 		eightBit,
 		unicode,
 		doubleSize: options.doubleSize,
+		textSizing: options.textSizing,
 		smoothScroll: options.smoothScroll,
 		designations: charsetDesignations({ technical: true, supplemental, eightBit }),
 	});
@@ -353,6 +354,35 @@ describe("vt420 renderer", () => {
 			]),
 		);
 		expect(s.emulator.screen().slice(0, 2)).toEqual(["  π", "        Keys"]);
+	});
+
+	it("draws a double-height pair twice the size where the terminal has text sizing, and as a whole", () => {
+		const s = setup({ doubleSize: false, unicode: true, textSizing: true });
+		const pi = s.charset.cells(" π", ATTR_BOLD);
+		const keys = [...s.charset.cells("        "), ...s.charset.cells("Keys", ATTR_BOLD | ATTR_UNDERLINE)];
+		const banner = (cells: number[], rest: string): Frame =>
+			frameOf(s.charset, [
+				{ cells, attr: LINE_DOUBLE_TOP },
+				{ cells, attr: LINE_DOUBLE_BOTTOM },
+				{ cells: keys, attr: LINE_DOUBLE_WIDTH },
+				rest,
+			]);
+		const first = s.draw(banner(pi, "plain text"));
+		expect(first).not.toContain("\x1b#");
+		// one OSC 66 for the run in bold, on the top row; the bottom row is the scaled text's
+		expect(first).toMatch(/\x1b\[0?;?1m\x1b\]66;s=2; π\x1b\\/);
+		expect(first.match(/\x1b\]66;/g)).toHaveLength(1);
+		// double width alone stays letter-spaced, and the rest of the screen is drawn as ever
+		expect(s.emulator.screen().slice(2, 4)).toEqual([`${" ".repeat(16)}K e y s`, "plain text"]);
+		// the same pair again sends nothing for it
+		expect(s.draw(banner(pi, "plain text"))).not.toContain("66;");
+		// a changed pair goes as a whole: both rows cleared, then drawn again
+		const again = s.draw(banner(s.charset.cells(" pi", ATTR_BOLD), "plain text"));
+		expect(again).toMatch(/\x1b\[2K[\s\S]*\x1b\[2K[\s\S]*\x1b\]66;s=2; pi\x1b\\/);
+		// and so does one that gives way to ordinary rows, which are then drawn in full
+		const plain = s.draw(frameOf(s.charset, ["hello", "world", "", "plain text"]));
+		expect(plain).not.toContain("66;");
+		expect(s.emulator.screen().slice(0, 4)).toEqual(["hello", "world", "", "plain text"]);
 	});
 
 	it("draws double-width and double-height lines", () => {

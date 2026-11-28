@@ -40,6 +40,11 @@ export interface TerminalCapabilities {
 	attributeExtent?: number;
 	/** False when the terminal ignores double-width and double-height lines, as most emulators do. */
 	doubleSize?: boolean;
+	/**
+	 * Kitty's text sizing (OSC 66): an emulator without DEC double-size lines that draws a double-height pair as text
+	 * twice the size instead, as kitty does from 0.40.
+	 */
+	textSizing?: boolean;
 	/** The terminal answers DSR 5 with its four-byte status report, the cheapest way to learn it has drawn a frame. */
 	deviceStatus?: boolean;
 	/** DECLRMM and DECSLRM: left and right margins, so a rectangle narrower than the screen can scroll. */
@@ -87,6 +92,8 @@ export interface ProbeResult {
 	utf8Column?: number;
 	/** Cursor column after moving far right on a double-width line. */
 	doubleWidthColumn?: number;
+	/** Cursor column after a space at twice the size (OSC 66): 3 where the terminal draws it, 1 where it does not. */
+	textSizingColumn?: number;
 	modes: Map<string, number>;
 }
 
@@ -172,12 +179,19 @@ export const EMULATOR_ESCAPE_TIMEOUT_MS = 50;
 const UTF8_PROBE_ROW = 2;
 /** Made double width for a moment: a terminal that honours it keeps the cursor within half the screen. */
 const DOUBLE_WIDTH_PROBE_ROW = 3;
+/** A space at twice the size: a terminal with text sizing moves the cursor two cells. */
+const TEXT_SIZING_PROBE_ROW = 4;
 
-/** Every report the probe asks for. DA1 goes last: terminals answer in order, so its reply ends the probe. */
-export function probeQueries(): string {
+/**
+ * Every report the probe asks for. DA1 goes last: terminals answer in order, so its reply ends the probe. The text
+ * sizing test ends with ST, never BEL, which a DEC terminal may not take as the end of a string, and is left out inside
+ * zellij, which drops OSC 66.
+ */
+export function probeQueries(env: NodeJS.ProcessEnv = process.env): string {
 	return [
 		`\x1b7\x1b[${UTF8_PROBE_ROW}H\xc3\xa9\x1b[6n\x1b8`,
 		`\x1b7\x1b[${DOUBLE_WIDTH_PROBE_ROW}H\x1b#6\x1b[${DOUBLE_WIDTH_PROBE_ROW};999H\x1b[6n\x1b#5\x1b8`,
+		...(env.ZELLIJ === undefined ? [`\x1b7\x1b[${TEXT_SIZING_PROBE_ROW}H\x1b]66;s=2; \x1b\\\x1b[6n\x1b8`] : []),
 		...SETTING_REQUESTS.map((request) => `\x1bP$q${request}\x1b\\`),
 		"\x1b[&u",
 		'\x1b["v',
@@ -219,6 +233,8 @@ export function recordResponse(probe: ProbeResult, response: TerminalResponse): 
 			if (probe.utf8Column === undefined && response.row === UTF8_PROBE_ROW) probe.utf8Column = response.col;
 			else if (probe.doubleWidthColumn === undefined && response.row === DOUBLE_WIDTH_PROBE_ROW) {
 				probe.doubleWidthColumn = response.col;
+			} else if (probe.textSizingColumn === undefined && response.row === TEXT_SIZING_PROBE_ROW) {
+				probe.textSizingColumn = response.col;
 			} else probe.cpr = { row: response.row, col: response.col };
 			break;
 		case "mode":
@@ -282,6 +298,9 @@ export function capabilitiesFromProbe(
 		...(screenReverse === undefined ? {} : { screenReverse }),
 		...(smoothScroll === undefined ? {} : { smoothScroll }),
 		doubleSize: options.doubleSize === "on" || (options.doubleSize === "auto" && doubleWidth),
+		...(unicode && options.doubleSize === "auto" && !doubleWidth && probe.textSizingColumn === 3
+			? { textSizing: true }
+			: {}),
 		leftRightMargins: reportedMode(probe, "?69") !== undefined,
 		...(!unicode && da1?.includes(7) ? { softFont: true } : {}),
 		...(probe.status ? { deviceStatus: true } : {}),

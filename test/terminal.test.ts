@@ -26,7 +26,7 @@ function probe(options: EmulatorOptions): ProbeResult {
 		},
 	});
 	const emulator = new Vt420Emulator({ ...options, onResponse: (bytes) => parser.feed(bytes) });
-	emulator.feed(probeQueries());
+	emulator.feed(probeQueries({}));
 	parser.dispose();
 	return result;
 }
@@ -72,6 +72,24 @@ describe("vt420 terminal probe", () => {
 		expect(restoreSequence(emptyProbe(), caps, {})).not.toContain("?5");
 	});
 
+	it("draws double-height pairs twice the size on an emulator that moved its cursor over a scaled space", () => {
+		const kitty = emptyProbe();
+		Object.assign(kitty, { utf8Column: 2, doubleWidthColumn: 80, textSizingColumn: 3 });
+		expect(capabilitiesFromProbe(kitty, AUTO, {}, undefined)).toMatchObject({ doubleSize: false, textSizing: true });
+		// a terminal that dropped the sequence, zellij for one, and an explicit --double-size, go without
+		const dropped = emptyProbe();
+		Object.assign(dropped, { utf8Column: 2, doubleWidthColumn: 80, textSizingColumn: 1 });
+		expect(capabilitiesFromProbe(dropped, AUTO, {}, undefined).textSizing).toBeUndefined();
+		expect(capabilitiesFromProbe(kitty, { ...AUTO, doubleSize: "off" }, {}, undefined).textSizing).toBeUndefined();
+		// the test ends with ST, not BEL, and stays out of zellij
+		expect(probeQueries({})).toContain("\x1b]66;s=2; \x1b\\");
+		expect(probeQueries({ ZELLIJ: "0" })).not.toContain("]66;");
+		// a VT420 ignores it and still answers everything after it
+		const vt420 = probe({ rows: 24, columns: 80, statusType: 1 });
+		expect(vt420.textSizingColumn).toBe(1);
+		expect(vt420.da1).toBeDefined();
+	});
+
 	it("detects a UTF-8 terminal from the cursor advance of a two-byte character", () => {
 		const utf8 = capabilitiesFromProbe(probe({ rows: 24, columns: 80, utf8: true }), AUTO, {}, undefined);
 		expect(utf8).toMatchObject({ unicode: true, technical: true, supplemental: "latin1", rows: 24, columns: 80 });
@@ -114,7 +132,7 @@ describe("vt420 terminal probe", () => {
 		expect(size({ rows: 24, columns: 80 }, "off")).toBe(false);
 		expect(capabilitiesFromProbe(emptyProbe(), AUTO, {}, undefined).doubleSize).toBe(true);
 		const emulator = new Vt420Emulator({ rows: 24, columns: 80 });
-		emulator.feed(probeQueries());
+		emulator.feed(probeQueries({}));
 		expect(emulator.lines.map((_, row) => emulator.lineAttr(row)).every((attr) => attr === 0)).toBe(true);
 		expect({ row: emulator.row, col: emulator.col }).toEqual({ row: 0, col: 0 });
 	});

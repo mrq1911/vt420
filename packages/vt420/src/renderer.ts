@@ -49,6 +49,8 @@ export interface RendererOptions {
 	unicode?: boolean;
 	/** False for a terminal that ignores DECDWL and DECDHL: double-size lines go out letter-spaced. */
 	doubleSize?: boolean;
+	/** Without DECDHL, a double-height pair goes out as text twice the size (kitty's OSC 66); double width stays spaced. */
+	textSizing?: boolean;
 	/** DECLRMM and DECSLRM work, so a rectangle narrower than the screen can scroll, such as one pane among others. */
 	leftRightMargins?: boolean;
 	/** The terminal is set to smooth scroll anyway (DECSCLM), so rolling text needs no mode switch. */
@@ -94,6 +96,7 @@ export function rendererFor(caps: {
 	doubleSize?: boolean;
 	leftRightMargins?: boolean;
 	smoothScroll?: boolean;
+	textSizing?: boolean;
 }): Renderer {
 	return new Renderer({
 		rows: caps.rows,
@@ -104,6 +107,7 @@ export function rendererFor(caps: {
 		eightBit: caps.eightBit,
 		unicode: caps.unicode,
 		doubleSize: caps.doubleSize !== false,
+		textSizing: caps.doubleSize === false && caps.textSizing === true,
 		leftRightMargins: caps.leftRightMargins === true,
 		smoothScroll: caps.smoothScroll === true,
 		designations: charsetDesignations(caps),
@@ -209,7 +213,9 @@ export class Renderer {
 
 	/** The frame in the pieces it is made of, each a whole sequence or character, so a line can pause between any two. */
 	renderParts(desired: Frame): string[] {
-		const frame = this.options.doubleSize === false ? { ...desired, lines: singleSize(desired.lines) } : desired;
+		const scaled = this.options.doubleSize === false && this.options.textSizing === true;
+		const frame =
+			this.options.doubleSize === false ? { ...desired, lines: singleSize(desired.lines, scaled) } : desired;
 		this.out = [];
 		if (!this.valid) this.clearAll();
 		this.setRegion(frame.scroll);
@@ -217,13 +223,18 @@ export class Renderer {
 		this.roll(frame);
 		const beforeScroll = this.out.length;
 		// the rectangle search covers whole rows too, and finds panes the row comparison would misread; a shift the
-		// frame asks for scrolls the region whatever it saves
-		if (this.options.leftRightMargins && !frame.shift) {
+		// frame asks for scrolls the region whatever it saves. Text twice the size spans two rows, which a scroll could
+		// split, and an emulator repaints for free, so nothing scrolls while some is on the screen or in the frame.
+		const sized = scaled && [...frame.lines, ...this.screen].some((line) => line.attr === LINE_DOUBLE_TOP);
+		if (sized) {
+			// nothing to scroll
+		} else if (this.options.leftRightMargins && !frame.shift) {
 			for (let pass = 0; pass < RECTANGLE_PASSES && this.scrollRectangle(frame); pass++);
 		} else this.hardwareScroll(frame);
 		this.scrollEnd = this.out.length > beforeScroll ? this.out.length : 0;
 		for (let row = 0; row < this.options.rows; row++) {
-			this.diffLine(row, frame.lines[row] ?? { cells: [], attr: LINE_SINGLE });
+			const line = frame.lines[row] ?? { cells: [], attr: LINE_SINGLE };
+			if (!scaled || !this.sizedLine(row, line, frame.lines[row + 1])) this.diffLine(row, line);
 		}
 		this.useSoft(false);
 		if (this.options.statusLine && frame.status) this.diffStatus(frame.status);
@@ -535,6 +546,66 @@ export class Renderer {
 		return { scroll, after, bytes };
 	}
 
+	/**
+	 * Rows of a double-height pair, and rows where one was, on a terminal drawing it as text twice the size: true when
+	 * this draws the row, false when it is left as an ordinary row. The pair goes as a whole, since the terminal wipes
+	 * a scaled character when any cell of it is written.
+	 */
+	private sizedLine(row: number, desired: Line, below: Line | undefined): boolean {
+		const current = this.screen[row]!;
+		if (desired.attr === LINE_DOUBLE_BOTTOM) return true;
+		if (current.attr !== LINE_DOUBLE_TOP && desired.attr !== LINE_DOUBLE_TOP) return false;
+		const columns = this.options.columns;
+		const bottom = below ?? { cells: [], attr: LINE_DOUBLE_BOTTOM };
+		const next = this.screen[row + 1];
+		if (
+			current.attr === desired.attr &&
+			lineKey(current.cells, current.attr, columns) === lineKey(desired.cells, desired.attr, columns) &&
+			next !== undefined &&
+			lineKey(next.cells, next.attr, columns) === lineKey(bottom.cells, bottom.attr, columns)
+		) {
+			return true;
+		}
+		const rows = current.attr === LINE_DOUBLE_TOP || desired.attr === LINE_DOUBLE_TOP ? [row, row + 1] : [row];
+		for (const at of rows.filter((at) => at < this.options.rows)) {
+			this.moveTo(at, 0);
+			this.emit("\x1b[2K");
+			this.screen[at] = { cells: new Array(columns).fill(BLANK), attr: LINE_SINGLE };
+		}
+		if (desired.attr !== LINE_DOUBLE_TOP) return false;
+		this.drawSized(row, desired.cells);
+		this.screen[row] = { cells: desired.cells.slice(), attr: LINE_DOUBLE_TOP };
+		if (row + 1 < this.options.rows) this.screen[row + 1] = { cells: bottom.cells.slice(), attr: LINE_DOUBLE_BOTTOM };
+		return true;
+	}
+
+	/** A row's characters at twice the size, one OSC 66 for each run in one rendition. */
+	private drawSized(row: number, cells: readonly number[]): void {
+		let end = Math.min(cells.length, lineWidth(LINE_DOUBLE_TOP, this.options.columns));
+		while (end > 0 && cells[end - 1] === BLANK) end--;
+		if (end === 0) return;
+		if (this.gl !== SET_ASCII) {
+			this.emit(LOCKING_SHIFT[SET_ASCII]!);
+			this.gl = SET_ASCII;
+		}
+		this.moveTo(row, 0);
+		let col = 0;
+		while (col < end) {
+			const attrs = cells[col]! & ATTR_MASK;
+			let text = "";
+			for (; col < end && (cells[col]! & ATTR_MASK) === attrs; col++) {
+				const set = cellSet(cells[col]!);
+				const code = cellCode(cells[col]!);
+				text += set === SET_ASCII ? String.fromCharCode(code) : cellToUnicode(set, code, "latin1");
+			}
+			this.setAttrs(attrs);
+			this.emit(`\x1b]66;s=2;${text}\x1b\\`);
+		}
+		// where the terminal leaves the cursor after scaled text is its own business: the next move is absolute
+		this.cursorRow = -1;
+		this.cursorCol = -1;
+	}
+
 	private diffLine(row: number, desired: Line): void {
 		let current = this.screen[row]!;
 		if (current.attr !== desired.attr) {
@@ -831,11 +902,14 @@ export class Renderer {
 
 /**
  * Double-size lines as a terminal without them can show: each character followed by a space in its rendition,
- * which keeps the layout of a double-width line, and a double-height pair on its top row only.
+ * which keeps the layout of a double-width line, and a double-height pair on its top row only. With text sizing a
+ * whole double-height pair stays as it is, for the renderer to draw twice the size.
  */
-function singleSize(lines: readonly Line[]): Line[] {
+function singleSize(lines: readonly Line[], keepPairs: boolean): Line[] {
 	return lines.map((line, index): Line => {
 		if (line.attr === LINE_SINGLE) return line;
+		if (keepPairs && line.attr === LINE_DOUBLE_TOP && lines[index + 1]?.attr === LINE_DOUBLE_BOTTOM) return line;
+		if (keepPairs && line.attr === LINE_DOUBLE_BOTTOM && lines[index - 1]?.attr === LINE_DOUBLE_TOP) return line;
 		if (line.attr === LINE_DOUBLE_BOTTOM && lines[index - 1]?.attr === LINE_DOUBLE_TOP) {
 			return { cells: [], attr: LINE_SINGLE };
 		}
