@@ -150,6 +150,22 @@ them. `--list` shows the playlist, `--baud` sets the speed.
 Both pace what they send by the terminal's answers, two pieces of under a hundred bytes out at most, so a VT420 on a
 fast line, gliding or not, is never sent more than its input buffer holds.
 
+## The font, for terminal emulators
+
+`media/fonts` has the VT420's own characters as TrueType fonts, every dot of the V1.4 firmware's glyphs a rectangle as
+tall as the tube draws it, so a cell keeps the terminal's proportions: VT420 Regular, and VT420 Bold with each dot
+carried one dot to the right, as a DEC terminal's bold is. They cover ASCII, Latin-1, DEC line drawing and DEC
+Technical; an emulator draws anything else from its fallback fonts. Copied into `~/.local/share/fonts` (then
+`fc-cache -f`), kitty takes them as
+
+```
+font_family VT420
+bold_font   VT420 Bold
+```
+
+though kitty draws box-drawing characters itself, whatever the font. `npm run font` builds them again from the
+emulator's glyphs (it needs Python's fontTools), the same bytes each time.
+
 ## Development
 
 ```bash
@@ -170,4 +186,5 @@ and on main stages each package whose version npm does not have yet, the SDK fir
 publishing, with provenance. A staged version goes public once a maintainer approves it with 2FA (`npm stage approve`,
 or on npmjs.com). Programs that use them take the new version when they bump their dependency.
 
-MIT licensed; the VT323 font in `src/web/fonts` is under the SIL Open Font License.
+MIT licensed; the VT323 font in `src/web/fonts` is under the SIL Open Font License. The fonts in `media/fonts` are
+drawn from the VT420's firmware, as the emulator's glyphs are.

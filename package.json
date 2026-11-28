@@ -15,7 +15,8 @@
 	"scripts": {
 		"check": "biome check --write --error-on-warnings . && tsc --noEmit",
 		"test": "vitest --run",
-		"build": "npm run build --workspaces"
+		"build": "npm run build --workspaces",
+		"font": "node scripts/font-glyphs.ts | python3 scripts/font-ttf.py - media/fonts"
 	},
 	"dependencies": {
 		"@mrq/vt420": "^0.1.0",
